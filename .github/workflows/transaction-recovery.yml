@@ -1,0 +1,32 @@
+name: Pamac transaction recovery
+on:
+  push:
+    branches: [test/transaction-owner-recovery]
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git vala meson ninja pkgconf glib2-devel gobject-introspection json-glib libsoup3 polkit appstream flatpak dbus python-gobject
+      - uses: actions/checkout@v4
+      - name: Build libpamac, daemon and coordinator
+        run: |
+          meson setup build --prefix=/usr --libdir=lib --sysconfdir=/etc -Denable-aur=true -Denable-appstream=true -Denable-flatpak=true -Denable-snap=false
+          meson compile -C build
+          meson install -C build --no-rebuild
+      - name: Run isolated D-Bus regression tests
+        shell: bash
+        run: |
+          # The worker is deliberately a fixture, not a package-manager call.
+          mv /usr/bin/pamac-checkupdates /usr/bin/pamac-checkupdates.real
+          printf '%s\n' '#!/bin/sh' 'printf "R\\tsample  1 -> 2\\n"' 'exit 100' > /usr/bin/pamac-checkupdates
+          chmod +x /usr/bin/pamac-checkupdates
+          dbus-run-session -- bash -ec '
+            export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+            /usr/bin/pamac-update-coordinator &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            python tests/transaction-recovery.py
+          '

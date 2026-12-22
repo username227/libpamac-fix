@@ -41,6 +41,8 @@ namespace Pamac {
 
 		public abstract void invalidate () throws DBusError, IOError;
 
+		public abstract bool get_transaction_active () throws DBusError, IOError;
+
 		public signal void transaction_started ();
 		public signal void transaction_finished (bool success, bool full_default_upgrade);
 
@@ -54,3 +56,4 @@ namespace Pamac {
 			int status, string[] updates);
 	}
 }
+

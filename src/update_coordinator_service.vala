@@ -10,7 +10,171 @@
  * for VCS discovery; CheckFinished delivers results asynchronously.
  */
 namespace Pamac {
-	public class UpdateCoordinatorService : Object, UpdateCoordinator {
+	[DBus (name = "org.manjaro.pamac.UpdateCoordinator1")]
+	public class UpdateCoordinatorService : Object {
+		// Server-side class accepts the authenticated D-Bus sender as an
+		// implicit argument. The client interface/wire signatures stay intact.
+		public signal void transaction_started ();
+		public signal void transaction_finished (bool success, bool full_default_upgrade);
+		public signal void check_started (string profile, uint64 check_id);
+		public signal void check_progress (string profile, uint64 check_id, string package_name,
+			uint current, uint total, string phase);
+		public signal void check_stalled (string profile, uint64 check_id);
+		public signal void check_finished (string profile, uint64 check_id, int status, string[] updates);
+
+		const uint OWNER_POLL_SECONDS = 5;
+		HashTable<string, string> transaction_owners = new HashTable<string, string> (str_hash, str_equal);
+		DBusConnection? session_bus;
+		Config config;
+		uint owner_poll_source = 0;
+		bool abandoned_pending = false;
+		bool overlapping_transactions = false;
+		string last_defer_reason = "";
+
+		internal void monitor_owners (DBusConnection conn) {
+			session_bus = conn;
+			conn.signal_subscribe ("org.freedesktop.DBus", "org.freedesktop.DBus",
+				"NameOwnerChanged", "/org/freedesktop/DBus", null, DBusSignalFlags.NONE,
+				(connection, sender_name, object_path, interface_name, signal_name, parameters) => {
+					string name, old_owner, new_owner;
+					parameters.get ("(sss)", out name, out old_owner, out new_owner);
+					if (name.has_prefix (":") && new_owner == "") {
+						owner_disappeared (name);
+					}
+				});
+		}
+
+		private void owner_disappeared (string owner) {
+			var iter = HashTableIter<string, string> (transaction_owners);
+			unowned string id;
+			unowned string recorded_owner;
+			while (iter.next (out id, out recorded_owner)) {
+				if (recorded_owner == owner) {
+					message ("Pamac transaction %s owner %s disconnected", id, owner);
+					iter.remove ();
+					abandoned_pending = true;
+				}
+			}
+		}
+
+		private void log_deferred (string reason) {
+			if (last_defer_reason != reason) {
+				message ("Pamac update check deferred: %s", reason);
+				last_defer_reason = reason;
+			}
+		}
+
+		private void validate_owners () {
+			if (session_bus == null) {
+				return;
+			}
+			// Reconcile even if NameOwnerChanged was missed. A bus error is
+			// NOT proof of disconnection.
+			foreach (unowned string owner in transaction_owners.get_values ()) {
+				try {
+					Variant reply = session_bus.call_sync ("org.freedesktop.DBus",
+						"/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+						new Variant ("(s)", owner), new VariantType ("(b)"),
+						DBusCallFlags.NONE, 1000, null);
+					bool alive;
+					reply.get ("(b)", out alive);
+					if (!alive) {
+						// Copy the name before removing entries from the table.
+						string gone = owner;
+						owner_disappeared (gone);
+						break;
+					}
+				} catch (Error e) {
+					log_deferred ("cannot validate transaction owner: " + e.message);
+					break;
+				}
+			}
+		}
+
+		private bool recovery_safe () {
+			config.reload ();
+			if (File.new_for_path (Path.build_filename (config.db_path, "db.lck")).query_exists ()) {
+				log_deferred ("pacman database lock held");
+				return false;
+			}
+			// Ask the privileged daemon without activating it. A running but
+			// idle daemon is not a package operation. Unknown state is unsafe.
+			try {
+				var system_bus = Bus.get_sync (BusType.SYSTEM);
+				Variant reply = system_bus.call_sync ("org.manjaro.pamac.daemon",
+					"/org/manjaro/pamac/daemon", "org.manjaro.pamac.daemon",
+					"GetBusy", null, new VariantType ("(b)"),
+					DBusCallFlags.NO_AUTO_START, 1000, null);
+				bool busy;
+				reply.get ("(b)", out busy);
+				if (busy) {
+					log_deferred ("privileged daemon still busy");
+					return false;
+				}
+			} catch (DBusError.SERVICE_UNKNOWN e) {
+				// No running privileged daemon.
+			} catch (DBusError.NAME_HAS_NO_OWNER e) {
+				// No running privileged daemon.
+			} catch (Error e) {
+				log_deferred ("cannot establish daemon state: " + e.message);
+				return false;
+			}
+			if (config.support_aur) {
+				string build_dir = config.aur_build_dir;
+				if (Posix.geteuid () == 0) {
+					build_dir = "/var/cache/pamac";
+				} else if (build_dir == "/tmp" || build_dir == "/var/tmp") {
+					build_dir = Path.build_filename (build_dir,
+						"pamac-build-%s".printf (Environment.get_user_name ()));
+				}
+				var lock = new AurBuildLock (build_dir);
+				if (lock.try_acquire () != 1) {
+					log_deferred ("AUR source/build lock unavailable");
+					return false;
+				}
+				lock.release ();
+			}
+			return true;
+		}
+
+		private bool poll_transactions () {
+			validate_owners ();
+			if (transaction_owners.size () != 0) {
+				return true;
+			}
+			if (abandoned_pending) {
+				if (checking || !recovery_safe ()) {
+					return true;
+				}
+				abandoned_pending = false;
+				transaction_active = false;
+				overlapping_transactions = false;
+				last_defer_reason = "";
+				last_status = 103;
+				invalidation_epoch++;
+				completed_at = 0;
+				message ("Pamac abandoned transaction recovered; requesting fresh update check");
+				transaction_finished (false, false);
+				try {
+					recheck_after_transaction ();
+				} catch (Error e) {
+					warning ("Could not request recovery check: %s", e.message);
+				}
+			}
+			owner_poll_source = 0;
+			return false;
+		}
+
+		public bool get_transaction_active () throws DBusError, IOError {
+			if (transaction_active) {
+				validate_owners ();
+				if (!abandoned_pending) {
+					log_deferred ("transaction active");
+				}
+			}
+			return transaction_active;
+		}
+
 		bool checking = false;
 		bool stalled = false;
 		bool transaction_active = false;
@@ -35,7 +199,7 @@ namespace Pamac {
 			// or rename entries in <DBPath>/local, while -Sy does not.
 			// Other clients can also call Invalidate explicitly. The completed
 			// result cache is deliberately limited to 30 seconds.
-			var config = new Config ("/etc/pamac.conf");
+			config = new Config ("/etc/pamac.conf");
 			var local_db = File.new_for_path (Path.build_filename (config.db_path, "local"));
 			try {
 				local_db_monitor = local_db.monitor_directory (FileMonitorFlags.WATCH_MOVES);
@@ -132,8 +296,14 @@ namespace Pamac {
 		// This is a state signal, not an update check. Invalidate any prior
 		// snapshot but retain the tray's last-known icon/count while packages
 		// are being prepared, downloaded, built and installed.
-		public uint64 begin_transaction () throws DBusError, IOError {
+		public uint64 begin_transaction (BusName sender) throws DBusError, IOError {
+			overlapping_transactions = overlapping_transactions || transaction_active;
 			current_transaction_id++;
+			transaction_owners.insert (current_transaction_id.to_string (), sender);
+			message ("Pamac transaction %s started by %s", current_transaction_id.to_string (), sender);
+			if (owner_poll_source == 0) {
+				owner_poll_source = Timeout.add_seconds (OWNER_POLL_SECONDS, poll_transactions);
+			}
 			transaction_active = true;
 			recheck_queued = false;
 			invalidation_epoch++;
@@ -143,16 +313,30 @@ namespace Pamac {
 		}
 
 		public void finish_transaction (uint64 transaction_id,
-			bool success, bool full_default_upgrade) throws DBusError, IOError {
-			if (!transaction_active || transaction_id == 0 ||
-				transaction_id != current_transaction_id) {
+			bool success, bool full_default_upgrade, BusName sender) throws DBusError, IOError {
+			string id = transaction_id.to_string ();
+			if (!transaction_active || transaction_owners.lookup (id) != sender) {
+				message ("Ignoring Pamac transaction completion %s from %s (not owner)", id, sender);
 				return;
 			}
-			transaction_active = false;
+			transaction_owners.remove (id);
+			message ("Pamac transaction %s completed by %s: success=%s", id, sender, success.to_string ());
 			invalidation_epoch++;
 			completed_at = 0;
 			recheck_queued = false;
-			bool verified_complete = success && full_default_upgrade;
+			if (transaction_owners.size () != 0 || abandoned_pending) {
+				// Never clear the busy state while another owner or an
+				// abandoned operation may still be modifying package state.
+				return;
+			}
+			transaction_active = false;
+			last_defer_reason = "";
+			bool verified_complete = success && full_default_upgrade && !overlapping_transactions;
+			overlapping_transactions = false;
+			if (owner_poll_source != 0) {
+				Source.remove (owner_poll_source);
+				owner_poll_source = 0;
+			}
 			transaction_finished (success, verified_complete);
 			if (verified_complete) {
 				// A complete default-profile sysupgrade just checked and
@@ -333,6 +517,9 @@ namespace Pamac {
 			status = last_status;
 			updates = copy_lines (last_updates);
 			if (transaction_active) {
+				if (!abandoned_pending) {
+					log_deferred ("transaction active");
+				}
 				running = false;
 				status = 103;
 				updates = {};
@@ -469,7 +656,8 @@ int main (string[] args) {
 		BusNameOwnerFlags.NONE,
 		(conn) => {
 			try {
-				conn.register_object<Pamac.UpdateCoordinator> (
+				coordinator.monitor_owners (conn);
+				conn.register_object<Pamac.UpdateCoordinatorService> (
 					"/org/manjaro/pamac/UpdateCoordinator1", coordinator);
 			} catch (IOError e) {
 				warning ("Could not register Pamac update coordinator: %s", e.message);
@@ -484,3 +672,4 @@ int main (string[] args) {
 	loop.run ();
 	return 0;
 }
+
