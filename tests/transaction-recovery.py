@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run only inside an isolated disposable build container (private D-Bus)."""
 import os
+import fcntl
+import subprocess
 import time
 from pathlib import Path
 from gi.repository import Gio, GLib
@@ -76,3 +78,55 @@ wait_until(lambda: not active(observer))
 wait_until(lambda: call(observer, "TryJoin", "(s)", ("default",))[3] == 100)
 assert call(observer, "TryJoin", "(s)", ("default",))[4] == ["sample  1 -> 2"]
 print("PASS: ownership, concurrent clients, verified snapshot, lock-protected recovery")
+
+# Root builds use the fixed /var/cache/pamac build directory.
+# This file is inside a disposable Arch CI container.
+with open("/var/cache/pamac.pamac-aur.lock", "w") as aur_lock:
+    fcntl.flock(aur_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    client = connect()
+    begin(client)
+    client.close_sync(None)
+    time.sleep(7)
+    assert active(observer), "recovered while AUR flock was held"
+    fcntl.flock(aur_lock, fcntl.LOCK_UN)
+wait_until(lambda: not active(observer))
+wait_until(lambda: call(observer, "TryJoin", "(s)", ("default",))[3] == 100)
+print("PASS: AUR flock prevents abandoned transaction recovery")
+
+# Exercise the real daemon shutdown path without doing a package refresh:
+# a held pacman lock forces the worker to wait; cancel it while the lock is
+# still held. The remembered quit must stop the daemon afterward.
+DAEMON = "org.manjaro.pamac.daemon"
+DAEMON_PATH = "/org/manjaro/pamac/daemon"
+def daemon_call(method, signature="()", args=()):
+    return b.call_sync(DAEMON, DAEMON_PATH, DAEMON, method, GLib.Variant(signature, args),
+                       None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+
+def daemon_ready():
+    return observer.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                              "org.freedesktop.DBus", "NameHasOwner",
+                              GLib.Variant("(s)", (DAEMON,)), None,
+                              Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+
+lock.touch(exist_ok=False)
+daemon = subprocess.Popen(["/usr/bin/pamac-daemon"])
+try:
+    wait_until(daemon_ready)
+    time.sleep(1)
+    daemon_call("StartTransRefresh", "(b)", (False,))
+    wait_until(lambda: daemon_call("GetBusy")[0])
+    quit_msg = Gio.DBusMessage.new_method_call(DAEMON, DAEMON_PATH, DAEMON, "Quit")
+    quit_msg.set_flags(Gio.DBusMessageFlags.NO_REPLY_EXPECTED)
+    b.send_message(quit_msg, Gio.DBusSendMessageFlags.NONE)
+    b.flush_sync(None)
+    time.sleep(2)
+    assert daemon.poll() is None, "daemon quit while worker was active"
+    daemon_call("TransCancel")
+    wait_until(lambda: daemon.poll() is not None)
+    assert daemon.returncode == 0
+    print("PASS: daemon remembers shutdown and exits after canceled worker")
+finally:
+    if daemon.poll() is None:
+        daemon.terminate()
+        daemon.wait(timeout=10)
+    lock.unlink()

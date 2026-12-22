@@ -25,6 +25,7 @@ namespace Pamac {
 		const uint OWNER_POLL_SECONDS = 5;
 		HashTable<string, string> transaction_owners = new HashTable<string, string> (str_hash, str_equal);
 		DBusConnection? session_bus;
+		Config config;
 		uint owner_poll_source = 0;
 		bool abandoned_pending = false;
 		bool overlapping_transactions = false;
@@ -91,7 +92,7 @@ namespace Pamac {
 		}
 
 		private bool recovery_safe () {
-			var config = new Config ("/etc/pamac.conf");
+			config.reload ();
 			if (File.new_for_path (Path.build_filename (config.db_path, "db.lck")).query_exists ()) {
 				log_deferred ("pacman database lock held");
 				return false;
@@ -120,7 +121,9 @@ namespace Pamac {
 			}
 			if (config.support_aur) {
 				string build_dir = config.aur_build_dir;
-				if (build_dir == "/tmp" || build_dir == "/var/tmp") {
+				if (Posix.geteuid () == 0) {
+					build_dir = "/var/cache/pamac";
+				} else if (build_dir == "/tmp" || build_dir == "/var/tmp") {
 					build_dir = Path.build_filename (build_dir,
 						"pamac-build-%s".printf (Environment.get_user_name ()));
 				}
@@ -165,7 +168,9 @@ namespace Pamac {
 		public bool get_transaction_active () throws DBusError, IOError {
 			if (transaction_active) {
 				validate_owners ();
-				log_deferred ("transaction active or awaiting safe recovery");
+				if (!abandoned_pending) {
+					log_deferred ("transaction active");
+				}
 			}
 			return transaction_active;
 		}
@@ -194,7 +199,7 @@ namespace Pamac {
 			// or rename entries in <DBPath>/local, while -Sy does not.
 			// Other clients can also call Invalidate explicitly. The completed
 			// result cache is deliberately limited to 30 seconds.
-			var config = new Config ("/etc/pamac.conf");
+			config = new Config ("/etc/pamac.conf");
 			var local_db = File.new_for_path (Path.build_filename (config.db_path, "local"));
 			try {
 				local_db_monitor = local_db.monitor_directory (FileMonitorFlags.WATCH_MOVES);
@@ -512,7 +517,9 @@ namespace Pamac {
 			status = last_status;
 			updates = copy_lines (last_updates);
 			if (transaction_active) {
-				log_deferred ("transaction active or awaiting safe recovery");
+				if (!abandoned_pending) {
+					log_deferred ("transaction active");
+				}
 				running = false;
 				status = 103;
 				updates = {};
