@@ -30,6 +30,7 @@ namespace Pamac {
 		AlpmUtils alpm_utils;
 		int running_threads;
 		int pending_authorizations;
+		uint deferred_quit_source;
 		FileMonitor lockfile_monitor;
 		Cond lockfile_cond;
 		Mutex lockfile_mutex;
@@ -875,6 +876,10 @@ namespace Pamac {
 
 		// Read-only, non-activating query used by the session coordinator.
 		public bool get_busy () throws Error {
+			return is_busy ();
+		}
+
+		private bool is_busy () {
 			return AtomicInt.get (ref running_threads) != 0 ||
 				AtomicInt.get (ref pending_authorizations) != 0 ||
 				alpm_utils.downloading_updates;
@@ -882,13 +887,26 @@ namespace Pamac {
 
 		[DBus (no_reply = true)]
 		public void quit () throws Error {
-			// do not quit if downloading updates
-			if (alpm_utils.downloading_updates) {
+			if (!is_busy ()) {
+				loop.quit ();
 				return;
 			}
-			if (AtomicInt.get (ref running_threads) == 0) {
-				loop.quit ();
+			if (deferred_quit_source != 0) {
+				return;
 			}
+			// A client can request shutdown after receiving a completion
+			// signal but before its worker decrements running_threads.
+			// Remember the request without interrupting any active work.
+			message ("Pamac daemon shutdown deferred until idle");
+			deferred_quit_source = Timeout.add_seconds (1, () => {
+				if (is_busy ()) {
+					return true;
+				}
+				deferred_quit_source = 0;
+				message ("Pamac daemon completing deferred shutdown");
+				loop.quit ();
+				return false;
+			});
 		}
 	}
 }
