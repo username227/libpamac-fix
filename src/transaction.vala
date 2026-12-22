@@ -23,6 +23,10 @@ namespace Pamac {
 		bool waiting;
 		unowned Config config;
 		unowned MainContext context;
+		// Both GUI and CLI create short-lived coordinator proxies. Retain
+		// their shared session connection until this Transaction is gone,
+		// so BeginTransaction and FinishTransaction have the same owner.
+		DBusConnection? coordinator_session_connection;
 		// run transaction data
 		AlpmUtils alpm_utils;
 		// STEP4_SONAME_NORMAL_FALLBACK: true only after explicit Build-and-verify consent.
@@ -97,6 +101,13 @@ namespace Pamac {
 		construct {
 			config = database.config;
 			context = database.context;
+			if (Posix.geteuid () != 0 || Environment.get_variable ("DBUS_SESSION_BUS_ADDRESS") != null) {
+				try {
+					coordinator_session_connection = Bus.get_sync (BusType.SESSION);
+				} catch (Error e) {
+					// Root/headless installations may not have a session bus.
+				}
+			}
 			alpm_utils = new AlpmUtils (config);
 			if (Posix.geteuid () == 0) {
 				// we are root
@@ -2499,3 +2510,4 @@ namespace Pamac {
 		}
 	}
 }
+

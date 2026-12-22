@@ -29,6 +29,7 @@ namespace Pamac {
 		Config config;
 		AlpmUtils alpm_utils;
 		int running_threads;
+		int pending_authorizations;
 		FileMonitor lockfile_monitor;
 		Cond lockfile_cond;
 		Mutex lockfile_mutex;
@@ -220,6 +221,7 @@ namespace Pamac {
 		}
 
 		async bool check_authorization (BusName sender) {
+			AtomicInt.inc (ref pending_authorizations);
 			bool authorized = false;
 			try {
 				Polkit.Authority authority = yield Polkit.Authority.get_async ();
@@ -236,6 +238,7 @@ namespace Pamac {
 			} catch (Error e) {
 				emit_error (sender, _("Authentication failed"), {e.message});
 			}
+			AtomicInt.dec_and_test (ref pending_authorizations);
 			return authorized;
 		}
 
@@ -272,8 +275,8 @@ namespace Pamac {
 				bool authorized = check_authorization.end (res);
 				if (authorized) {
 					try {
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("write_alpm_config", () => {
-							AtomicInt.inc (ref running_threads);
 							lockfile_mutex.lock ();
 							alpm_utils.alpm_config.write (new_alpm_conf);
 							alpm_utils.alpm_config.reload ();
@@ -283,6 +286,7 @@ namespace Pamac {
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						write_alpm_config_finished (sender);
 					}
@@ -328,8 +332,8 @@ namespace Pamac {
 				bool authorized = check_authorization.end (res);
 				if (authorized) {
 					try {
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("generate_mirrors_list", () => {
-							AtomicInt.inc (ref running_threads);
 							try {
 								var process = new Subprocess.newv (
 									{"pacman-mirrors", "--no-color", "-c", country},
@@ -350,6 +354,7 @@ namespace Pamac {
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						generate_mirrors_list_finished (sender);
 					}
@@ -385,8 +390,8 @@ namespace Pamac {
 				bool authorized = check_authorization.end (res);
 				if (authorized) {
 					try {
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("set_pkgreason", () => {
-							AtomicInt.inc (ref running_threads);
 							lockfile_mutex.lock ();
 							bool success = alpm_utils.set_pkgreason (sender, pkgname, reason);
 							lockfile_mutex.unlock ();
@@ -395,6 +400,7 @@ namespace Pamac {
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						set_pkgreason_finished (sender, false);
 					}
@@ -414,8 +420,8 @@ namespace Pamac {
 					cancellables_table.insert (sender, new Cancellable ());
 				}
 				var cancellable = cancellables_table.lookup (sender);
+				AtomicInt.inc (ref running_threads);
 				new Thread<int>.try ("download_updates", () => {
-					AtomicInt.inc (ref running_threads);
 					bool success = wait_for_lock (sender, cancellable, true);
 					if (success) {
 						// nested thread to exit when cancelled
@@ -436,6 +442,7 @@ namespace Pamac {
 					return 0;
 				});
 			} catch (Error e) {
+				AtomicInt.dec_and_test (ref running_threads);
 				emit_error (sender, "Daemon Error", {e.message});
 				download_updates_finished (sender, false);
 			}
@@ -451,8 +458,8 @@ namespace Pamac {
 							cancellables_table.insert (sender, new Cancellable ());
 						}
 						var cancellable = cancellables_table.lookup (sender);
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("download_pkgs", () => {
-							AtomicInt.inc (ref running_threads);
 							var dload_paths = new GenericArray<string> ();
 							bool success = wait_for_lock (sender, cancellable, true);
 							if (success) {
@@ -474,6 +481,7 @@ namespace Pamac {
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						download_pkgs_finished (sender, {});
 					}
@@ -529,8 +537,8 @@ namespace Pamac {
 					cancellables_table.insert (sender, new Cancellable ());
 				}
 				var cancellable = cancellables_table.lookup (sender);
+				AtomicInt.inc (ref running_threads);
 				new Thread<int>.try ("trans_refresh", () => {
-					AtomicInt.inc (ref running_threads);
 					if (alpm_utils.downloading_updates) {
 						// cancel download updates
 						alpm_utils.cancellable.cancel ();
@@ -558,6 +566,7 @@ namespace Pamac {
 					return 0;
 				});
 			} catch (Error e) {
+				AtomicInt.dec_and_test (ref running_threads);
 				emit_error (sender, "Daemon Error", {e.message});
 				trans_refresh_finished (sender, false);
 			}
@@ -570,8 +579,8 @@ namespace Pamac {
 					cancellables_table.insert (sender, new Cancellable ());
 				}
 				var cancellable = cancellables_table.lookup (sender);
+				AtomicInt.inc (ref running_threads);
 				new Thread<int>.try ("trans_refresh_files", () => {
-					AtomicInt.inc (ref running_threads);
 					if (alpm_utils.downloading_updates) {
 						// cancel download updates
 						alpm_utils.cancellable.cancel ();
@@ -599,6 +608,7 @@ namespace Pamac {
 					return 0;
 				});
 			} catch (Error e) {
+				AtomicInt.dec_and_test (ref running_threads);
 				emit_error (sender, "Daemon Error", {e.message});
 				trans_refresh_files_finished (sender, false);
 			}
@@ -611,8 +621,8 @@ namespace Pamac {
 					cancellables_table.insert (sender, new Cancellable ());
 				}
 				var cancellable = cancellables_table.lookup (sender);
+				AtomicInt.inc (ref running_threads);
 				new Thread<int>.try ("trans_refresh_aur", () => {
-					AtomicInt.inc (ref running_threads);
 					if (alpm_utils.downloading_updates) {
 						// cancel download updates
 						alpm_utils.cancellable.cancel ();
@@ -640,6 +650,7 @@ namespace Pamac {
 					return 0;
 				});
 			} catch (Error e) {
+				AtomicInt.dec_and_test (ref running_threads);
 				emit_error (sender, "Daemon Error", {e.message});
 				trans_refresh_aur_finished (sender, false);
 			}
@@ -707,8 +718,8 @@ namespace Pamac {
 							cancellables_table.insert (sender, new Cancellable ());
 						}
 						var cancellable = cancellables_table.lookup (sender);
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("trans_run", () => {
-							AtomicInt.inc (ref running_threads);
 							if (alpm_utils.downloading_updates) {
 								// cancel download updates
 								alpm_utils.cancellable.cancel ();
@@ -746,6 +757,7 @@ namespace Pamac {
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						trans_run_finished (sender, false);
 					}
@@ -769,14 +781,15 @@ namespace Pamac {
 				bool authorized = check_authorization.end (res);
 				if (authorized) {
 					try {
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("snap_trans_run", () => {
-							AtomicInt.inc (ref running_threads);
 							bool success = snap_plugin.trans_run (sender, to_install_copy, to_remove_copy);
 							snap_trans_run_finished (sender, success);
 							AtomicInt.dec_and_test (ref running_threads);
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						snap_trans_run_finished (sender, false);
 					}
@@ -795,14 +808,15 @@ namespace Pamac {
 				return;
 			}
 			try {
+				AtomicInt.inc (ref running_threads);
 				new Thread<int>.try ("snap_switch_channel", () => {
-					AtomicInt.inc (ref running_threads);
 					bool success = snap_plugin.switch_channel (sender, snap_name, snap_channel);
 					snap_switch_channel_finished (sender, success);
 					AtomicInt.dec_and_test (ref running_threads);
 					return 0;
 				});
 			} catch (Error e) {
+				AtomicInt.dec_and_test (ref running_threads);
 				emit_error (sender, "Daemon Error", {e.message});
 				snap_switch_channel_finished (sender, false);
 			}
@@ -823,8 +837,8 @@ namespace Pamac {
 				bool authorized = check_authorization.end (res);
 				if (authorized) {
 					try {
+						AtomicInt.inc (ref running_threads);
 						new Thread<int>.try ("flatpak_trans_run", () => {
-							AtomicInt.inc (ref running_threads);
 							bool success = flatpak_plugin.trans_run (sender, to_install_copy, to_remove_copy, to_upgrade_copy,
 								config.remove_unused_flatpak_deps);
 							flatpak_trans_run_finished (sender, success);
@@ -832,6 +846,7 @@ namespace Pamac {
 							return 0;
 						});
 					} catch (Error e) {
+						AtomicInt.dec_and_test (ref running_threads);
 						emit_error (sender, "Daemon Error", {e.message});
 						flatpak_trans_run_finished (sender, false);
 					}
@@ -856,6 +871,13 @@ namespace Pamac {
 				flatpak_plugin.trans_cancel (sender);
 			}
 			alpm_utils.trans_cancel (sender);
+		}
+
+		// Read-only, non-activating query used by the session coordinator.
+		public bool get_busy () throws Error {
+			return AtomicInt.get (ref running_threads) != 0 ||
+				AtomicInt.get (ref pending_authorizations) != 0 ||
+				alpm_utils.downloading_updates;
 		}
 
 		[DBus (no_reply = true)]
@@ -900,3 +922,4 @@ void main () {
 	loop = new MainLoop ();
 	loop.run ();
 }
+

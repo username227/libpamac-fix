@@ -142,7 +142,26 @@ namespace Pamac {
 		}
 
 		public void check_updates () {
+			// Reconcile local state with the service instead of trusting a
+			// potentially missed transaction_finished signal forever.
+			if (coordinator != null) {
+				try {
+					bool active = coordinator.get_transaction_active ();
+					if (active && !transaction_in_progress) {
+						transaction_in_progress = true;
+						transaction_sequence++;
+						updates_updating ();
+					} else if (!active && transaction_in_progress) {
+						transaction_in_progress = false;
+						transaction_sequence++;
+						updates_operation_finished (false, false);
+					}
+				} catch (Error e) {
+					message ("Cannot validate Pamac transaction state: %s", e.message);
+				}
+			}
 			if (transaction_in_progress) {
+				message ("Scheduled Pamac update check deferred: transaction active");
 				return;
 			}
 			uint64 observed_transaction_sequence = transaction_sequence;
@@ -248,3 +267,4 @@ namespace Pamac {
 		}
 	}
 }
+
