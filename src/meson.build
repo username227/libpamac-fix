@@ -79,10 +79,10 @@ endif
 libpamac = library('pamac',
 	sources: ['package.vala', 'alpm_package.vala', 'utils.vala',
 			'plugin_loader.vala', 'alpm_config.vala', 'pamac_config.vala', 'version.vala',
-			'aur_interface.vala', 'database.vala', 'transaction.vala', 'alpm_utils.vala',
+			'aur_interface.vala', 'database.vala', 'transaction.vala', 'aur_build_lock.vala', 'aur_build_lock.c', 'alpm_utils.vala',
 			'transaction_interface.vala', 'transaction_interface_root.vala', 'daemon_interface.vala',
 			'transaction_interface_daemon.vala', 'snap_interface.vala', 'flatpak_interface.vala',
-			'appstream_interface.vala', 'updates_checker.vala'],
+			'appstream_interface.vala', 'updates_checker.vala', 'update_coordinator.vala'],
 	dependencies: [alpm_deps, math, libsoup, gmodule],
 	vala_args: common_vala_args,
 	c_args: [common_c_args, alpm_c_args],
@@ -108,13 +108,21 @@ custom_target('pamac typelib', command: [g_ir_compiler, '--shared-library', 'lib
 executable('pamac-daemon',
 	sources: ['version.vala', 'package.vala', 'alpm_package.vala', 'aur_interface.vala', 'utils.vala',
 				'alpm_utils.vala', 'alpm_config.vala', 'pamac_config_daemon.vala', 'daemon.vala', 'plugin_loader.vala',
-				'database.vala', 'appstream_interface.vala', 'snap_interface.vala', 'flatpak_interface.vala'],
+				'database.vala', 'aur_build_lock.vala', 'aur_build_lock.c', 'appstream_interface.vala', 'snap_interface.vala', 'flatpak_interface.vala'],
 	dependencies: [alpm_deps, math, libsoup, polkit, gmodule],
 	vala_args: common_vala_args,
 	c_args: [common_c_args, alpm_c_args],
 	install : true)
 
 libpamac_dep = declare_dependency(link_with: libpamac)
+
+# A user-session D-Bus service coordinates ordinary update discovery.
+# It is independent of the root package-transaction daemon.
+executable('pamac-update-coordinator',
+	sources: ['update_coordinator_service.vala', 'aur_build_lock.vala', 'aur_build_lock.c'],
+	dependencies: [gio, libpamac_dep],
+	vala_args: common_vala_args,
+	install: true)
 
 executable('pamac-checkupdates',
 	sources: ['checkupdates.vala'],
@@ -134,3 +142,4 @@ executable('outdated-checker',
 	vala_args: common_vala_args,
 	c_args: [common_c_args, alpm_c_args],
 	install : true)
+

@@ -698,7 +698,7 @@ namespace Pamac {
 			}
 		}
 
-		public void get_flatpak_updates (ref GenericArray<FlatpakPackage> pkgs) {
+		public bool get_flatpak_updates (GenericArray<FlatpakPackage> pkgs) {
 			try {
 				lock (pkgs_cache)  {
 					GenericArray<unowned Flatpak.InstalledRef> update_apps = installation.list_installed_refs_for_update ();
@@ -715,8 +715,10 @@ namespace Pamac {
 						}
 					}
 				}
+				return true;
 			} catch (Error e) {
-				warning (e.message);
+				warning ("Flatpak update discovery failed: %s", e.message);
+				return false;
 			}
 		}
 
@@ -803,7 +805,40 @@ namespace Pamac {
 			emit_error (sender, message, details);
 		}
 
-		public bool trans_run (string sender, string[] to_install, string[] to_remove, string[] to_upgrade) {
+		// Match the full "flatpak uninstall --unused" policy, rather than
+		// the transaction's narrower automatic end-of-life runtime cleanup.
+		// Query only AFTER a successful uninstall so Flatpak evaluates
+		// dependencies against the resulting installed application set.
+		bool remove_unused_dependencies () {
+			try {
+				GenericArray<unowned Flatpak.InstalledRef> unused_refs =
+					installation.list_unused_refs (null, cancellable);
+				if (unused_refs.length == 0) {
+					return true;
+				}
+				var cleanup = new Flatpak.Transaction.for_installation (installation, cancellable);
+				foreach (unowned Flatpak.InstalledRef unused_ref in unused_refs) {
+					cleanup.add_uninstall (unused_ref.format_ref ());
+				}
+				do_emit_script_output (dgettext (null,
+					"Removing unused Flatpak runtimes and extensions") + "...");
+				cleanup.ready.connect (() => { return true; });
+				cleanup.new_operation.connect (on_new_operation);
+				// Unlike ordinary Flatpak update operations, a failed
+				// cleanup must not be silently treated as a success.
+				cleanup.operation_error.connect ((operation, error, detail) => {
+					do_emit_script_output (error.message);
+					return false;
+				});
+				return cleanup.run (cancellable);
+			} catch (Error e) {
+				do_emit_error (dgettext (null, "Flatpak unused dependency cleanup failed"),
+					{e.message});
+				return false;
+			}
+		}
+
+		public bool trans_run (string sender, string[] to_install, string[] to_remove, string[] to_upgrade, bool remove_unused_deps) {
 			this.sender = sender;
 			cancellable.reset ();
 			try {
@@ -823,11 +858,22 @@ namespace Pamac {
 					transaction.add_update (name, null, null);
 				}
 				if (to_upgrade.length > 0) {
-					// add runtime updates
+					// Include runtime dependencies, but never add a runtime twice
+					// when the caller already selected it from the update list.
 					GenericArray<unowned Flatpak.InstalledRef> update_apps = installation.list_installed_refs_for_update ();
 					foreach (unowned Flatpak.InstalledRef installed_ref in update_apps) {
 						if (installed_ref.kind == Flatpak.RefKind.RUNTIME) {
-							transaction.add_update (installed_ref.format_ref (), null, null);
+							string runtime_ref = installed_ref.format_ref ();
+							bool already_queued = false;
+							foreach (unowned string id in to_upgrade) {
+								if (id.split ("/", 2)[1] == runtime_ref) {
+									already_queued = true;
+									break;
+								}
+							}
+							if (!already_queued) {
+								transaction.add_update (runtime_ref, null, null);
+							}
 						}
 					}
 				}
@@ -837,6 +883,12 @@ namespace Pamac {
 				transaction.new_operation.connect (on_new_operation);
 				transaction.operation_error.connect (on_operation_error);
 				bool success = transaction.run (cancellable);
+				// Only an explicit application removal triggers cleanup. A
+				// standard install/upgrade must leave unrelated runtimes alone.
+				// A failed uninstall never schedules dependency cleanup.
+				if (success && remove_unused_deps && to_remove.length > 0) {
+					success = remove_unused_dependencies ();
+				}
 				refresh ();
 				return success;
 			} catch (Error e) {

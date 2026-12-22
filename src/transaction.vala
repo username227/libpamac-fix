@@ -23,8 +23,14 @@ namespace Pamac {
 		bool waiting;
 		unowned Config config;
 		unowned MainContext context;
+		// Both GUI and CLI create short-lived coordinator proxies. Retain
+		// their shared session connection until this Transaction is gone,
+		// so BeginTransaction and FinishTransaction have the same owner.
+		DBusConnection? coordinator_session_connection;
 		// run transaction data
 		AlpmUtils alpm_utils;
+		// STEP4_SONAME_NORMAL_FALLBACK: true only after explicit Build-and-verify consent.
+		bool verify_after_aur_build;
 		bool sysupgrading;
 		bool force_refresh;
 		int trans_flags;
@@ -36,6 +42,8 @@ namespace Pamac {
 		GenericSet<string?> clone_files;
 		GenericSet<string?> clone_deps_files;
 		GenericSet<string?> ignorepkgs;
+		// One-transaction exceptions to IgnorePkg explicitly selected in GTK.
+		GenericSet<string?> explicitly_selected_ignored_updates;
 		GenericSet<string?> overwrite_files;
 		GenericSet<string?> to_install_as_dep;
 		HashTable<string, SnapPackage> snap_to_install;
@@ -63,6 +71,11 @@ namespace Pamac {
 		public bool install_as_dep { get; set; }
 		public bool install_as_explicit { get; set; }
 		public bool no_refresh { get; set; }
+		// Only GTK opts into reuse; CLI transactions remain independent.
+		public bool reuse_recent_vcs_sources { get; set; }
+		// Once a package-manager commit starts, the old update list must be
+		// treated as potentially stale even if the operation later fails.
+		public bool package_state_may_have_changed { get; private set; }
 
 		public signal void emit_action (string action);
 		public signal void emit_action_progress (string action, string status, double progress);
@@ -88,6 +101,13 @@ namespace Pamac {
 		construct {
 			config = database.config;
 			context = database.context;
+			if (Posix.geteuid () != 0 || Environment.get_variable ("DBUS_SESSION_BUS_ADDRESS") != null) {
+				try {
+					coordinator_session_connection = Bus.get_sync (BusType.SESSION);
+				} catch (Error e) {
+					// Root/headless installations may not have a session bus.
+				}
+			}
 			alpm_utils = new AlpmUtils (config);
 			if (Posix.geteuid () == 0) {
 				// we are root
@@ -118,6 +138,7 @@ namespace Pamac {
 			clone_files = new GenericSet<string?> (str_hash, str_equal);
 			clone_deps_files = new GenericSet<string?> (str_hash, str_equal);
 			ignorepkgs = new GenericSet<string?> (str_hash, str_equal);
+			explicitly_selected_ignored_updates = new GenericSet<string?> (str_hash, str_equal);
 			overwrite_files = new GenericSet<string?> (str_hash, str_equal);
 			to_install_as_dep = new GenericSet<string?> (str_hash, str_equal);
 			alpm_utils.choose_provider.connect (choose_provider_real);
@@ -220,6 +241,15 @@ namespace Pamac {
 		protected virtual async bool ask_edit_build_files (TransactionSummary summary) {
 			// no edit
 			return false;
+		}
+
+		// Conservative by default; CLI may override to ask for consent.
+		protected virtual async bool ask_unverified_aur_soname_build (GenericArray<string> warnings) {
+			return false;
+		}
+		// Noninteractive clients may fail closed instead of accepting a removal.
+		protected virtual bool permit_normal_aur_soname_fallback () {
+			return true;
 		}
 
 		protected virtual async void edit_build_files (GenericArray<string> pkgnames) {
@@ -347,6 +377,11 @@ namespace Pamac {
 				return;
 			}
 			unowned string real_aur_build_dir = database.get_real_aur_build_dir ();
+			var aur_lock = new AurBuildLock (real_aur_build_dir);
+			if (!(yield aur_lock.acquire_async ())) {
+				emit_error ("Could not lock AUR build files", new GenericArray<string> ());
+				return;
+			}
 			try {
 				yield transaction_interface.clean_build_files (real_aur_build_dir);
 			} catch (Error e) {
@@ -354,6 +389,7 @@ namespace Pamac {
 				details.add ("clean_build_files: %s".printf (e.message));
 				emit_error ("Daemon Error", details);
 			}
+			aur_lock.release ();
 		}
 
 		public async bool set_pkgreason_async (string pkgname, uint reason) {
@@ -416,11 +452,51 @@ namespace Pamac {
 			yield launch_subprocess ({"mkdir", "-p", aurdb_path});
 			aur_desc_list.remove_all ();
 			already_checked_aur_dep.remove_all ();
+			// Keep one consistent SRCINFO snapshot per package base.
+			var refreshed_srcinfo_bases = new GenericSet<string?> (str_hash, str_equal);
+			// Collect all binary outputs and current versions from each visited AUR base.
+			var candidate_bases = new HashTable<string, string> (str_hash, str_equal);
+			var candidate_versions = new HashTable<string, string> (str_hash, str_equal);
 			var to_build_array = new GenericArray<string> ();
 			foreach (unowned string pkgname in to_build) {
 				to_build_array.add (pkgname);
 			}
-			bool success = yield check_aur_dep_list (to_build_array);
+			bool success = yield check_aur_dep_list (to_build_array,
+				refreshed_srcinfo_bases, candidate_bases, candidate_versions);
+			if (success) {
+				// A split PKGBUILD builds all outputs, but only selected targets are
+				// installed. Include outdated installed siblings from selected bases
+				// so exact-version dependencies are checked as one ALPM transaction.
+				var selected_bases = new GenericSet<string?> (str_hash, str_equal);
+				foreach (unowned string name in to_build) {
+					unowned string? package_base = candidate_bases.lookup (name);
+					if (package_base != null) {
+						selected_bases.add (package_base.dup ());
+					}
+				}
+				var siblings = HashTableIter<string, string> (candidate_bases);
+				unowned string sibling;
+				unowned string sibling_base;
+				while (siblings.next (out sibling, out sibling_base)) {
+					if (!selected_bases.contains (sibling_base) ||
+						to_build.contains (sibling) ||
+						ignorepkgs.contains (sibling) ||
+						config.ignorepkgs.contains (sibling)) {
+						continue;
+					}
+					unowned AlpmPackage? installed = database.get_installed_pkg (sibling);
+					unowned string? candidate_version = candidate_versions.lookup (sibling);
+					if (installed != null && installed.installed_version != null &&
+						candidate_version != null &&
+						Alpm.pkg_vercmp (candidate_version, installed.installed_version) > 0) {
+						// No compatibility assumptions or auto-removal: libalpm
+						// still validates the complete package selection.
+						to_build.add (sibling.dup ());
+						emit_script_output (dgettext (null,
+							"Including related installed split package %s in this AUR upgrade").printf (sibling));
+					}
+				}
+			}
 			if (success && aur_desc_list.length > 0) {
 				// create a fake aur db
 				string tmp_aurdb_path = "%s/pamac_aur.db".printf (tmp_path);
@@ -447,7 +523,10 @@ namespace Pamac {
 			return success;
 		}
 
-		async bool check_aur_dep_list (GenericArray<string> pkgnames) {
+		async bool check_aur_dep_list (GenericArray<string> pkgnames,
+				GenericSet<string?> refreshed_srcinfo_bases,
+				HashTable<string, string> candidate_bases,
+				HashTable<string, string> candidate_versions) {
 			var dep_to_check = new GenericArray<string> ();
 			var to_get_from_aur = new GenericArray<string> ();
 			foreach (unowned string pkgname in pkgnames) {
@@ -458,9 +537,9 @@ namespace Pamac {
 					to_get_from_aur.add (pkgname);
 				}
 			}
-			HashTable<string, unowned AURPackage?> aur_pkgs = null;
+			HashTable<string, AURPackageLinked> aur_pkgs = null;
 			if (to_get_from_aur.length > 0) {
-				aur_pkgs = yield database.get_aur_pkgs_async (to_get_from_aur);
+				aur_pkgs = yield database.get_fresh_aur_pkgs_async (to_get_from_aur);
 			}
 			unowned string real_aur_build_dir = database.get_real_aur_build_dir ();
 			foreach (unowned string pkgname in pkgnames) {
@@ -474,6 +553,11 @@ namespace Pamac {
 				File? clone_dir = File.new_for_path (Path.build_filename (real_aur_build_dir, pkgname));
 				if (pkgname in clone_files) {
 					aur_pkg = aur_pkgs.lookup (pkgname);
+					if (aur_pkg != null) {
+						// Split outputs share their package base's source directory.
+						clone_dir = File.new_for_path (Path.build_filename (
+							real_aur_build_dir, aur_pkg.packagebase ?? pkgname));
+					}
 					if (aur_pkg == null) {
 						// may be a virtual package
 						// use search and add results
@@ -493,7 +577,7 @@ namespace Pamac {
 						// refresh build files
 						// use packagebase in case of split package
 						emit_action (dgettext (null, "Cloning %s build files").printf (aur_pkg.packagebase) + "...");
-						clone_dir = yield database.clone_build_files_async (aur_pkg.packagebase, false, build_cancellable);
+						clone_dir = yield database.clone_build_files_async (aur_pkg.packagebase ?? pkgname, false, build_cancellable);
 						if (build_cancellable.is_cancelled ()) {
 							return false;
 						}
@@ -503,30 +587,13 @@ namespace Pamac {
 							details.add (dgettext (null, "Failed to clone %s build files").printf (aur_pkg.packagebase));
 							emit_error (dgettext (null, "Failed to prepare transaction"), details);
 							return false;
-						} else {
-							emit_action (dgettext (null, "Generating %s information").printf (pkgname) + "...");
-							bool success = yield database.regenerate_srcinfo_async (pkgname, build_cancellable);
-							if (!success) {
-								// error
-								var details = new GenericArray<string> (1);
-								details.add (dgettext (null, "Failed to generate %s information").printf (pkgname));
-								emit_error (dgettext (null, "Failed to prepare transaction"), details);
-								return false;
-							}
 						}
+						// Refresh from PKGBUILD in the common preflight path below.
 					} else {
 						clone_files.add (aur_pkg.packagebase);
 					}
 				} else if (clone_dir.query_exists ()) {
-						emit_action (dgettext (null, "Generating %s information").printf (pkgname) + "...");
-						bool success = yield database.regenerate_srcinfo_async (pkgname, build_cancellable);
-						if (!success) {
-							// error
-							var details = new GenericArray<string> (1);
-							details.add (dgettext (null, "Failed to generate %s information").printf (pkgname));
-							emit_error (dgettext (null, "Failed to prepare transaction"), details);
-							return false;
-						}
+					// Refresh from PKGBUILD in the common preflight path below.
 				} else {
 					// didn't find the target
 					// parse all builddir to be sure to find it
@@ -547,7 +614,9 @@ namespace Pamac {
 									unowned string child_filename = child_info.get_name ();
 									if (child_filename == "PKGBUILD") {
 										// check pkgnames of srcinfo to targets
-										bool success = database.regenerate_srcinfo (filename, null);
+										// Keep directory scanning inexpensive. The selected
+										// source base is regenerated unconditionally below.
+										bool success = database.regenerate_srcinfo (filename, build_cancellable);
 										if (success) {
 											var srcinfo = child_file.get_child (".SRCINFO");
 											// read .SRCINFO
@@ -595,7 +664,22 @@ namespace Pamac {
 				emit_action (dgettext (null, "Checking %s dependencies").printf (pkgname) + "...");
 				string arch = Posix.utsname ().machine;
 				if (clone_dir.query_exists ()) {
-					// use .SRCINFO
+					// A newer mtime does not guarantee current dependencies:
+					// regenerate from PKGBUILD before using preliminary metadata.
+					string source_base = clone_dir.get_basename () ?? pkgname;
+					if (!(source_base in refreshed_srcinfo_bases)) {
+						emit_action (dgettext (null, "Generating %s information").printf (source_base) + "...");
+						bool generated = yield database.regenerate_srcinfo_async (
+							source_base, build_cancellable, true);
+						if (!generated) {
+							var details = new GenericArray<string> (1);
+							details.add (dgettext (null, "Failed to generate %s information").printf (source_base));
+							emit_error (dgettext (null, "Failed to prepare transaction"), details);
+							return false;
+						}
+						refreshed_srcinfo_bases.add (source_base);
+					}
+					// use the regenerated .SRCINFO
 					var srcinfo = clone_dir.get_child (".SRCINFO");
 					try {
 						// read .SRCINFO
@@ -717,6 +801,10 @@ namespace Pamac {
 						// create fake aur db entries
 						foreach (unowned string pkgname_found in pkgnames_found) {
 							unowned AURPackage? aur_pkg_found = pkgnames_table.get (pkgname_found);
+							if (aur_pkg_found.packagebase != null) {
+								candidate_bases.insert (pkgname_found.dup (), aur_pkg_found.packagebase.dup ());
+								candidate_versions.insert (pkgname_found.dup (), aur_pkg_found.version.dup ());
+							}
 							// populate empty list will global ones
 							if (global_depends.length != 0 && aur_pkg_found.depends.length == 0) {
 								aur_pkg_found.depends = global_depends.copy (strdup);
@@ -823,6 +911,10 @@ namespace Pamac {
 				} else {
 					// use aur infos
 					already_checked_aur_dep.add (aur_pkg.name);
+					if (aur_pkg.packagebase != null) {
+						candidate_bases.insert (aur_pkg.name.dup (), aur_pkg.packagebase.dup ());
+						candidate_versions.insert (aur_pkg.name.dup (), aur_pkg.version.dup ());
+					}
 					// write desc file
 					try {
 						string pkgdir = "%s-%s".printf (aur_pkg.name, aur_pkg.version);
@@ -955,7 +1047,8 @@ namespace Pamac {
 				}
 			}
 			if (dep_to_check.length > 0) {
-				return yield check_aur_dep_list (dep_to_check);
+				return yield check_aur_dep_list (dep_to_check,
+					refreshed_srcinfo_bases, candidate_bases, candidate_versions);
 			}
 			return true;
 		}
@@ -1075,12 +1168,38 @@ namespace Pamac {
 				return false;
 			}
 			bool success = true;
+			verify_after_aur_build = false;
+			package_state_may_have_changed = false;
 			if (sysupgrading ||
 				to_install.length > 0 ||
 				to_remove.length > 0 ||
 				to_load_local.length > 0 ||
 				to_load_remote.length > 0 ||
 				to_build.length > 0) {
+				AurBuildLock? aur_lock = null;
+				if (config.support_aur) {
+					// Acquire BEFORE any source refresh, dependency calculation,
+					// cloned build file, or makepkg invocation. Hold until the
+					// entire transaction, including package installation, ends.
+					aur_lock = new AurBuildLock (database.get_real_aur_build_dir ());
+					build_cancellable.reset ();
+					int lock_status = aur_lock.try_acquire ();
+					if (lock_status == 0) {
+						emit_action ("Waiting for another Pamac operation to finish...");
+						waiting = true;
+						start_waiting ();
+						bool acquired = yield aur_lock.acquire_async (build_cancellable);
+						waiting = false;
+						stop_waiting ();
+						if (!acquired) {
+							emit_error ("Could not acquire AUR build lock", new GenericArray<string> ());
+							return false;
+						}
+					} else if (lock_status < 0) {
+						emit_error ("Could not acquire AUR build lock", new GenericArray<string> ());
+						return false;
+					}
+				}
 				success = yield run_alpm_transaction ();
 				if (!dry_run && success) {
 					if (to_build_queue.get_length () != 0) {
@@ -1090,6 +1209,7 @@ namespace Pamac {
 					if (success) {
 						if (snap_to_install.length > 0 ||
 							snap_to_remove.length > 0) {
+							package_state_may_have_changed = true;
 							success = yield run_snap_transaction ();
 						}
 					}
@@ -1097,6 +1217,7 @@ namespace Pamac {
 						if (flatpak_to_install.length > 0 ||
 							flatpak_to_remove.length > 0 ||
 							flatpak_to_upgrade.length > 0) {
+							package_state_may_have_changed = true;
 							success = yield run_flatpak_transaction ();
 						}
 					}
@@ -1125,8 +1246,13 @@ namespace Pamac {
 				clone_files.remove_all ();
 				clone_deps_files.remove_all ();
 				ignorepkgs.remove_all ();
+				explicitly_selected_ignored_updates.remove_all ();
 				overwrite_files.remove_all ();
 				to_install_as_dep.remove_all ();
+				// The lock remains held through the last build and installation.
+				if (aur_lock != null) {
+					aur_lock.release ();
+				}
 			} else {
 				if (snap_to_install.length > 0) {
 					emit_action (dgettext (null, "Preparing") + "...");
@@ -1201,6 +1327,7 @@ namespace Pamac {
 					if (success) {
 						if (snap_to_install.length > 0 ||
 							snap_to_remove.length > 0) {
+							package_state_may_have_changed = true;
 							success = yield run_snap_transaction ();
 						}
 					}
@@ -1208,6 +1335,7 @@ namespace Pamac {
 						if (flatpak_to_install.length > 0 ||
 							flatpak_to_remove.length > 0 ||
 							flatpak_to_upgrade.length > 0) {
+							package_state_may_have_changed = true;
 							success = yield run_flatpak_transaction ();
 						}
 					}
@@ -1228,8 +1356,16 @@ namespace Pamac {
 		}
 
 		void add_config_ignore_pkgs () {
+			// Configuration may have been reloaded during database refresh.
+			// Apply explicit one-time selections AFTER loading its IgnorePkg set,
+			// keeping /etc/pacman.conf and all other exclusions untouched.
 			foreach (unowned string name in config.ignorepkgs) {
-				ignorepkgs.add (name);
+				if (!explicitly_selected_ignored_updates.contains (name)) {
+					ignorepkgs.add (name);
+				}
+			}
+			foreach (unowned string name in explicitly_selected_ignored_updates) {
+				ignorepkgs.remove (name);
 			}
 		}
 
@@ -1304,7 +1440,26 @@ namespace Pamac {
 			}
 			if (sysupgrading) {
 				if (config.check_aur_updates) {
-					var updates = yield database.get_aur_updates_async (ignorepkgs);
+					// Reopen the installed-package database before validating the
+					// VCS-only source fingerprint. An external VCS package upgrade
+					// must invalidate the snapshot; unrelated pacman changes must not.
+					database.refresh ();
+					// The sole AUR update query now refreshes VCS sources itself.
+					// Await it before selecting any build candidates.
+					if (config.check_aur_vcs_updates) {
+						emit_action (dgettext (null, "Checking development package sources") + "...");
+					}
+					var updates = yield database.get_aur_updates_async (
+						ignorepkgs, reuse_recent_vcs_sources, explicitly_selected_ignored_updates);
+					if (database.last_vcs_scan_reused) {
+						emit_action (dgettext (null, "Reused recently checked development package sources") + ".");
+					}
+					if (!database.last_vcs_refresh_success) {
+						var details = new GenericArray<string> (1);
+						details.add (dgettext (null, "One or more VCS sources could not be refreshed; upgrade cancelled to avoid stale build information"));
+						emit_error (dgettext (null, "Failed to refresh development sources"), details);
+						return false;
+					}
 					foreach (unowned AURPackage aur_pkg in updates.aur_updates) {
 						add_pkg_to_build (aur_pkg.name, true, true);
 					}
@@ -1457,6 +1612,33 @@ namespace Pamac {
 			set_flags ();
 			bool success = yield trans_check_prepare (out summary);
 			stop_preparing ();
+			if (!success && to_build.length > 0 &&
+			    alpm_utils.provisional_soname_deps.length > 0) {
+				bool accepted = yield ask_unverified_aur_soname_build (alpm_utils.provisional_soname_warnings);
+				if (accepted) {
+					// Exact temporary assumptions ONLY on the preliminary handle.
+					alpm_utils.allow_provisional_soname_build = true;
+					start_preparing ();
+					success = yield trans_check_prepare (out summary);
+					stop_preparing ();
+					alpm_utils.allow_provisional_soname_build = false;
+					if (success) {
+						verify_after_aur_build = true;
+					}
+				} else {
+					// No means use normal Pamac dependency resolution, NOT cancel.
+					// Noninteractive modes may explicitly refuse that fallback.
+					if (!permit_normal_aur_soname_fallback ()) {
+						emit_action (dgettext (null, "Transaction cancelled") + ".");
+						return false;
+					}
+					alpm_utils.use_normal_aur_soname_resolution = true;
+					start_preparing ();
+					success = yield trans_check_prepare (out summary);
+					stop_preparing ();
+					alpm_utils.use_normal_aur_soname_resolution = false;
+				}
+			}
 			if (!success) {
 				if (to_build.length > 0) {
 					var empty_summary = new TransactionSummary ();
@@ -1638,6 +1820,7 @@ namespace Pamac {
 						return false;
 					}
 					try {
+						package_state_may_have_changed = true;
 						success = yield transaction_interface.trans_run (sysupgrading,
 																	config.enable_downgrade,
 																	config.simple_install,
@@ -1649,7 +1832,8 @@ namespace Pamac {
 																	to_load_remote_array,
 																	to_install_as_dep_array,
 																	ignorepkgs_array,
-																	overwrite_files_array);
+																	overwrite_files_array,
+																	false);
 					} catch (Error e) {
 						var details = new GenericArray<string> (1);
 						details.add ("trans_run: %s".printf (e.message));
@@ -1757,6 +1941,11 @@ namespace Pamac {
 
 		public void add_temporary_ignore_pkg (string name) {
 			ignorepkgs.add (name);
+		}
+
+		public void add_explicitly_selected_ignored_update (string name) {
+			// Only the current upgrade may override a persistent IgnorePkg.
+			explicitly_selected_ignored_updates.add (name);
 		}
 
 		public void add_overwrite_file (string glob) {
@@ -2137,6 +2326,7 @@ namespace Pamac {
 			bool success = false;
 			try {
 				emit_script_output ("");
+				package_state_may_have_changed = true;
 				success = yield transaction_interface.trans_run (false, // sysupgrading,
 															false, // enable_downgrade
 															false, // simple_install
@@ -2148,7 +2338,8 @@ namespace Pamac {
 															new GenericArray<string> (), // to_load_remote
 															to_install_as_dep_array,
 															new GenericArray<string> (), // ignorepkgs
-															new GenericArray<string> ()); // overwrite_files
+															new GenericArray<string> (), // overwrite_files
+											verify_after_aur_build); // final-build SONAME policy
 			} catch (Error e) {
 				var details = new GenericArray<string> (1);
 				details.add ("trans_run: %s".printf (e.message));
@@ -2163,6 +2354,7 @@ namespace Pamac {
 				build_cancellable.cancel ();
 			} else if (waiting) {
 				waiting = false;
+				build_cancellable.cancel ();
 			} else {
 				try {
 					transaction_interface.trans_cancel ();
@@ -2318,3 +2510,4 @@ namespace Pamac {
 		}
 	}
 }
+

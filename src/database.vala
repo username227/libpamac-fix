@@ -23,6 +23,19 @@ namespace Pamac {
 		Alpm.Handle? alpm_handle;
 		Alpm.Handle? files_handle;
 		HashTable<string, AURPackageLinked> aur_vcs_pkgs;
+		public bool last_vcs_refresh_success { get; private set; }
+		public bool last_vcs_scan_reused { get; private set; }
+		string? recent_vcs_stamp = null;
+		int64 recent_vcs_checked_at = 0;
+		// Exact VCS package coverage of the verified update-page check.
+		// A transaction may ignore more packages, but may not reuse metadata
+		// for an unscanned package.
+		GenericSet<string?>? recent_vcs_checked_pkgs = null;
+		// A failed Flatpak lookup must never be reported as zero updates.
+		public bool last_flatpak_updates_success { get; private set; }
+		// True when a GUI/background update query intentionally omitted VCS
+		// packages because another Pamac transaction owns the build lock.
+		public bool vcs_updates_deferred { get; private set; }
 		HashTable<unowned string, AlpmPackageLinked> pkgs_cache;
 		HashTable<unowned string, AURPackageLinked> aur_pkgs_cache;
 		GenericArray<string> mirrors_countries;
@@ -41,6 +54,8 @@ namespace Pamac {
 		internal bool dbs_missing { get; private set; }
 
 		public signal void get_updates_progress (uint percent);
+		// Progress stages are emitted on the main context for CLI consumers.
+		public signal void vcs_refresh_progress (string pkgname, uint current, uint total, string stage);
 		public signal void emit_warning (string message);
 
 		public Database (Config config) {
@@ -51,6 +66,9 @@ namespace Pamac {
 			alpm_config = config.alpm_config;
 			context = MainContext.default ();
 			aur_vcs_pkgs = new HashTable<string, AURPackageLinked> (str_hash, str_equal);
+			last_vcs_refresh_success = true;
+			last_flatpak_updates_success = true;
+			vcs_updates_deferred = false;
 			pkgs_cache = new HashTable<unowned string, AlpmPackageLinked> (str_hash, str_equal);
 			aur_pkgs_cache = new HashTable<unowned string, AURPackageLinked> (str_hash, str_equal);
 			// get_user_agent defined in utils.vala
@@ -1723,7 +1741,7 @@ namespace Pamac {
 					cmdline.add ("fetch");
 					cmdline.add ("-q");
 					status = launch_subprocess (launcher, cmdline, cancellable);
-					if (cancellable.is_cancelled ()) {
+					if (cancellable != null && cancellable.is_cancelled ()) {
 						return null;
 					}
 					// write diff file
@@ -1842,12 +1860,12 @@ namespace Pamac {
 			return cmdline;
 		}
 
-		public bool regenerate_srcinfo (string pkgname, Cancellable? cancellable = null) {
+		public bool regenerate_srcinfo (string pkgname, Cancellable? cancellable = null, bool force = false) {
 			unowned string real_aur_build_dir = get_real_aur_build_dir ();
 			string pkgdir_name = Path.build_filename (real_aur_build_dir, pkgname);
 			var srcinfo = File.new_for_path (Path.build_filename (pkgdir_name, ".SRCINFO"));
 			var pkgbuild = File.new_for_path (Path.build_filename (pkgdir_name, "PKGBUILD"));
-			if (srcinfo.query_exists ()) {
+			if (!force && srcinfo.query_exists ()) {
 				// check if PKGBUILD was modified after .SRCINFO
 				try {
 					FileInfo info = srcinfo.query_info ("time::modified", 0);
@@ -1905,12 +1923,12 @@ namespace Pamac {
 			return false;
 		}
 
-		public async bool regenerate_srcinfo_async (string pkgname, Cancellable? cancellable = null) {
+		public async bool regenerate_srcinfo_async (string pkgname, Cancellable? cancellable = null, bool force = false) {
 			bool success = false;
 			string pkgname_copy = pkgname;
 			try {
 				new Thread<int>.try ("regenerate_srcinfo", () => {
-					success = regenerate_srcinfo (pkgname_copy, cancellable);
+					success = regenerate_srcinfo (pkgname_copy, cancellable, force);
 					context.invoke (regenerate_srcinfo_async.callback);
 					return 0;
 				});
@@ -2007,6 +2025,36 @@ namespace Pamac {
 			return data;
 		}
 
+		// Fresh, privately owned AUR objects for one dependency-planning pass.
+		// Do not replace aur_pkgs_cache entries: GTK callers may still hold
+		// unowned references to those shared cached package objects.
+		internal async HashTable<string, AURPackageLinked> get_fresh_aur_pkgs_async (GenericArray<string> pkgnames) {
+			var data = new HashTable<string, AURPackageLinked> (str_hash, str_equal);
+			if (!config.enable_aur) {
+				return data;
+			}
+			try {
+				new Thread<int>.try ("get_fresh_aur_pkgs", () => {
+					var aur_infos_list = aur_plugin.get_multi_infos (pkgnames);
+					lock (alpm_config) {
+						foreach (unowned AURInfos aur_infos in aur_infos_list) {
+							unowned string name = aur_infos.name;
+							unowned Alpm.Package? local_pkg = alpm_handle.localdb.get_pkg (name);
+							var pkg = new AURPackageLinked ();
+							pkg.initialise_from_aur_infos (aur_infos, local_pkg, this);
+							data.insert (name, pkg);
+						}
+					}
+					context.invoke (get_fresh_aur_pkgs_async.callback);
+					return 0;
+				});
+				yield;
+			} catch (Error e) {
+				warning (e.message);
+			}
+			return data;
+		}
+
 		public async void refresh_tmp_files_dbs_async () {
 			try {
 				new Thread<int>.try ("refresh_tmp_files_dbs", () => {
@@ -2070,7 +2118,176 @@ namespace Pamac {
 			return need_refresh;
 		}
 
-		void get_updates_real (ref Updates updates) {
+		// When a shared coordinator check has just completed, reuse the
+		// already refreshed VCS .SRCINFO while still taking the build flock
+		// for safe reads. Regular calls must continue refreshing sources.
+		// Reuse only a recent, complete check whose on-disk source metadata and
+		// installed-package state are unchanged. Called under alpm_config;
+		// transactions additionally own the exclusive AUR build lock.
+		string vcs_source_stamp () {
+			var state = new StringBuilder (get_real_aur_build_dir ());
+			state.append (alpm_config.dbpath);
+			state.append (config.check_aur_updates ? "aur-on" : "aur-off");
+			state.append (config.check_aur_vcs_updates ? "vcs-on" : "vcs-off");
+			// Only installed VCS packages and their source files determine
+			// whether a *source* scan is reusable. An unrelated pacman update,
+			// directory mtime change or non-VCS IgnorePkg edit is not a change
+			// to the checked VCS sources. The separate needed_vcs_pkgs
+			// coverage guard still rejects newly enabled/unscanned VCS names.
+			unowned Alpm.List<unowned Alpm.Package> installed = alpm_handle.localdb.pkgcache;
+			while (installed != null) {
+				unowned Alpm.Package pkg = installed.data;
+				if (pkg.name.has_suffix ("-git") || pkg.name.has_suffix ("-svn") ||
+					pkg.name.has_suffix ("-hg") || pkg.name.has_suffix ("-bzr")) {
+					state.append (pkg.name);
+					state.append ("=");
+					state.append (pkg.version);
+					state.append ("\n");
+					string[] metadata_files = {".SRCINFO", "PKGBUILD"};
+					foreach (unowned string filename in metadata_files) {
+						string pathname = Path.build_filename (
+							get_real_aur_build_dir (), pkg.name, filename);
+						try {
+							string contents;
+							FileUtils.get_contents (pathname, out contents);
+							state.append (Checksum.compute_for_string (ChecksumType.SHA256, contents));
+						} catch (FileError e) {
+							if (!(e is FileError.NOENT)) {
+								return "";
+							}
+							state.append ("missing:");
+							state.append (filename);
+						}
+					}
+				}
+				installed.next ();
+			}
+			// Transaction.run_alpm_transaction() refreshes its ALPM handle
+			// before requesting VCS updates, so a real installed VCS version
+			// change is seen without treating all pacman package writes as
+			// source invalidations.
+			return Checksum.compute_for_string (ChecksumType.SHA256, state.str);
+		}
+
+		// A responsive GTK update check uses a separate Database instance.
+		// The transaction still uses the manager's original Database, so its
+		// per-instance verified VCS state must be transferred deliberately.
+		//
+		// Call this ONLY after verifying a complete typed update result. In
+		// particular, a read-only coordinator join must first match the
+		// published package names and versions exactly. This method neither
+		// refreshes sources nor permits reuse without all existing guards.
+		public bool adopt_verified_vcs_snapshot (Database checked_database) {
+			bool debug = Environment.get_variable ("PAMAC_DEBUG_VCS_REUSE") == "1";
+			if (checked_database == this ||
+				!config.enable_aur || !config.check_aur_updates ||
+				!config.check_aur_vcs_updates ||
+				!checked_database.config.enable_aur ||
+				!checked_database.config.check_aur_updates ||
+				!checked_database.config.check_aur_vcs_updates ||
+				!checked_database.last_vcs_refresh_success ||
+				checked_database.vcs_updates_deferred ||
+				checked_database.recent_vcs_stamp == null ||
+				checked_database.recent_vcs_checked_pkgs == null) {
+				if (debug) {
+					message ("VCS snapshot handoff rejected: missing verified scan or AUR/VCS profile mismatch");
+				}
+				return false;
+			}
+
+			// Preserve the scanner's original timestamp, not the handoff time.
+			// A transfer must never extend the two-minute reuse window.
+			int64 age = GLib.get_monotonic_time () -
+				checked_database.recent_vcs_checked_at;
+			if (age < 0 || age > 2 * TimeSpan.MINUTE) {
+				if (debug) {
+					message ("VCS snapshot handoff rejected: age %.1f seconds outside 120-second window",
+						(double) age / (double) TimeSpan.SECOND);
+				}
+				return false;
+			}
+
+			// Use the same AUR source lock as normal metadata readers. If
+			// another transaction owns it, leave the transaction's existing
+			// full-refresh fallback intact.
+			var source_lock = new AurBuildLock (get_real_aur_build_dir ());
+			if (source_lock.try_acquire_shared () != 1) {
+				if (debug) {
+					message ("VCS snapshot handoff rejected: AUR source lock unavailable");
+				}
+				return false;
+			}
+			bool accepted = false;
+			lock (alpm_config) {
+				string stamp = vcs_source_stamp ();
+				if (stamp != "" &&
+					stamp == checked_database.recent_vcs_stamp) {
+					var checked_pkgs = checked_database.recent_vcs_checked_pkgs;
+					var copied_pkgs = new GenericSet<string?> (str_hash, str_equal);
+					foreach (unowned string pkgname in checked_pkgs) {
+						copied_pkgs.add (pkgname.dup ());
+					}
+					recent_vcs_stamp = stamp;
+					recent_vcs_checked_at = checked_database.recent_vcs_checked_at;
+					recent_vcs_checked_pkgs = copied_pkgs;
+					last_vcs_refresh_success = true;
+					accepted = true;
+				}
+			}
+			source_lock.release ();
+			if (debug) {
+				message (accepted ?
+					"VCS snapshot handoff accepted" :
+					"VCS snapshot handoff rejected: VCS installed-version/source fingerprint changed");
+			}
+			return accepted;
+		}
+
+		bool can_reuse_vcs_snapshot (GenericArray<string> needed_vcs_pkgs) {
+			bool debug = Environment.get_variable ("PAMAC_DEBUG_VCS_REUSE") == "1";
+			if (!config.enable_aur || !config.check_aur_updates ||
+				!config.check_aur_vcs_updates || !last_vcs_refresh_success ||
+				recent_vcs_stamp == null || recent_vcs_checked_pkgs == null) {
+				if (debug) {
+					message ("VCS source reuse rejected: no complete verified source snapshot or AUR/VCS disabled");
+				}
+				return false;
+			}
+			int64 age = GLib.get_monotonic_time () - recent_vcs_checked_at;
+			if (age < 0 || age > 2 * TimeSpan.MINUTE) {
+				if (debug) {
+					message ("VCS source reuse rejected: age %.1f seconds outside 120-second window",
+						(double) age / (double) TimeSpan.SECOND);
+				}
+				return false;
+			}
+			string stamp = vcs_source_stamp ();
+			if (stamp == "" || recent_vcs_stamp != stamp) {
+				if (debug) {
+					message ("VCS source reuse rejected: installed VCS versions or source metadata changed");
+				}
+				return false;
+			}
+			// AUR ignore selections after the check may shrink the source set.
+			// Newly included development packages must receive their own scan.
+			foreach (unowned string name in needed_vcs_pkgs) {
+				if (!recent_vcs_checked_pkgs.contains (name)) {
+					if (debug) {
+						message ("VCS source reuse rejected: unscanned VCS package %s", name);
+					}
+					return false;
+				}
+			}
+			if (debug) {
+				message ("VCS source reuse accepted: %u packages, %.1f seconds old",
+					needed_vcs_pkgs.length, (double) age / (double) TimeSpan.SECOND);
+			}
+			return true;
+		}
+
+		void get_updates_real (ref Updates updates, bool refresh_vcs = true) {
+			last_vcs_refresh_success = true;
+			vcs_updates_deferred = false;
 			// be sure we have the good updates
 			lock (alpm_config) {
 				// count this step as 5% of the total
@@ -2118,19 +2335,72 @@ namespace Pamac {
 					pkgcache.next ();
 				}
 				GenericArray<FlatpakPackage> flatpak_updates = updates.flatpak_updates;
-				if (config.check_flatpak_updates) {
-					flatpak_plugin.get_flatpak_updates (ref flatpak_updates);
+				last_flatpak_updates_success = !config.check_flatpak_updates;
+				if (config.check_flatpak_updates && config.enable_flatpak) {
+					last_flatpak_updates_success = flatpak_plugin.get_flatpak_updates (flatpak_updates);
 				}
 				if (config.check_aur_updates) {
-					if (config.check_aur_vcs_updates) {
-						refresh_vcs_sources (vcs_local_pkgs);
+					AurBuildLock? source_lock = null;
+					if (config.check_aur_vcs_updates && vcs_local_pkgs.length > 0) {
+						source_lock = new AurBuildLock (get_real_aur_build_dir ());
+						// Metadata-only typed readers use LOCK_SH concurrently.
+						// Transactions and source refreshes retain LOCK_EX.
+						int lock_status = refresh_vcs ? source_lock.try_acquire () :
+							source_lock.try_acquire_shared ();
+						if (lock_status == 1) {
+							// Lock protects both source updates and version reads.
+							// Shared clients must NEVER repeat makepkg -o or clone.
+							aur_vcs_pkgs.remove_all ();
+							if (refresh_vcs) {
+								last_vcs_refresh_success = refresh_vcs_sources (vcs_local_pkgs, true);
+							}
+						} else if (lock_status == 0) {
+							vcs_updates_deferred = true;
+							// Another transaction may be actively building. Defer
+							// VCS packages rather than inspecting mutable .SRCINFO.
+							var safe_local_pkgs = new GenericArray<string> ();
+							foreach (unowned string name in local_pkgs) {
+								if (!vcs_local_pkgs.find_with_equal_func (name, str_equal)) {
+									safe_local_pkgs.add (name);
+								}
+							}
+							local_pkgs = safe_local_pkgs;
+							vcs_local_pkgs = new GenericArray<string> ();
+							context.invoke (() => {
+								emit_warning ("Development package checks deferred while Pamac is building");
+								return false;
+							});
+						} else {
+							last_vcs_refresh_success = false;
+						}
 					}
-					// count this step as 5% of the total
 					context.invoke (() => {
 						get_updates_progress (95);
 						return false;
 					});
-					get_aur_updates_real (aur_plugin.get_multi_infos (local_pkgs), vcs_local_pkgs, ref updates);
+					if (last_vcs_refresh_success) {
+						get_aur_updates_real (aur_plugin.get_multi_infos (local_pkgs), vcs_local_pkgs, ref updates);
+						if (!vcs_updates_deferred && source_lock != null) {
+							string stamp = vcs_source_stamp ();
+							if (stamp != "") {
+								recent_vcs_stamp = stamp;
+								recent_vcs_checked_at = GLib.get_monotonic_time ();
+								recent_vcs_checked_pkgs = new GenericSet<string?> (str_hash, str_equal);
+								foreach (unowned string pkgname in vcs_local_pkgs) {
+									recent_vcs_checked_pkgs.add (pkgname.dup ());
+								}
+							}
+						}
+					} else {
+						context.invoke (() => {
+							emit_warning ("Development package source check failed; AUR update results are incomplete");
+							return false;
+						});
+					}
+					// Release only after all package versions have been read.
+					if (source_lock != null) {
+						source_lock.release ();
+					}
 					context.invoke (() => {
 						get_updates_progress (100);
 						return false;
@@ -2150,6 +2420,66 @@ namespace Pamac {
 			return updates;
 		}
 
+		// Non-blocking probe for a GUI waiting on a different Pamac transaction.
+		// 1: available, 0: another process holds it, -1: cannot access the lock.
+		// This does not start any source refresh or hold the lock across checks.
+		public int probe_aur_build_lock () {
+			var source_lock = new AurBuildLock (get_real_aur_build_dir ());
+			int lock_status = source_lock.try_acquire ();
+			if (lock_status == 1) {
+				source_lock.release ();
+			}
+			return lock_status;
+		}
+
+		// After an external Pamac transaction releases its lock, reload the
+		// installed/sync package handles and perform a NEW complete VCS check.
+		// Do not reuse a snapshot that preceded the other transaction.
+		public async Updates get_updates_after_aur_unlock_async () {
+			var updates = new Updates ();
+			try {
+				new Thread<int>.try ("get_updates_after_aur_unlock", () => {
+					refresh ();
+					get_updates_real (ref updates);
+					context.invoke (get_updates_after_aur_unlock_async.callback);
+					return 0;
+				});
+				yield;
+			} catch (Error e) {
+				last_vcs_refresh_success = false;
+				warning ("Could not start post-transaction update check: %s", e.message);
+			}
+			return updates;
+		}
+
+		// Use only after pamac-checkupdates finished with a complete 0/100
+		// result for this exact profile. Keeps typed package/ignored lists
+		// without initiating a second VCS source refresh.
+		public Updates get_updates_after_shared_check () {
+			// A different process may have synchronized repo databases;
+			// refresh the libalpm handles before resolving typed packages.
+			refresh ();
+			var updates = new Updates ();
+			get_updates_real (ref updates, false);
+			return updates;
+		}
+
+		public async Updates get_updates_after_shared_check_async () {
+			var updates = new Updates ();
+			try {
+				new Thread<int>.try ("get_shared_updates", () => {
+					refresh ();
+					get_updates_real (ref updates, false);
+					context.invoke (get_updates_after_shared_check_async.callback);
+					return 0;
+				});
+				yield;
+			} catch (Error e) {
+				warning (e.message);
+			}
+			return updates;
+		}
+
 		public async Updates get_updates_async () {
 			var updates = new Updates ();
 			try {
@@ -2165,33 +2495,184 @@ namespace Pamac {
 			return updates;
 		}
 
-		void refresh_vcs_sources (GenericArray<string> vcs_local_pkgs) {
-			foreach (unowned string pkgname in vcs_local_pkgs) {
-				// get last build files
-				AURInfos? aur_infos = aur_plugin.get_infos (pkgname);
-				if (aur_infos == null) {
-					// error
-					continue;
+
+		// Flatpak-only discovery for the CLI sysupgrade's final stage.
+		// Unlike get_updates_async, this never queries AUR or refreshes VCS.
+		// The boolean result distinguishes an empty list from a failed lookup.
+		public async bool collect_flatpak_updates_async (GenericArray<FlatpakPackage> pkgs) {
+			if (!config.enable_flatpak || !config.check_flatpak_updates) {
+				return false;
+			}
+			bool success = false;
+			try {
+				new Thread<int>.try ("get_flatpak_updates_only", () => {
+					success = flatpak_plugin.get_flatpak_updates (pkgs);
+					context.invoke (collect_flatpak_updates_async.callback);
+					return 0;
+				});
+				yield;
+			} catch (Error e) {
+				warning ("Unable to start Flatpak update discovery: %s", e.message);
+			}
+			return success;
+		}
+
+		// Consistent, category-aware lines for direct-check publication.
+		// Keep this identical to pamac-checkupdates' visible format, so
+		// GTK and CLI can publish a complete typed snapshot without rerunning
+		// VCS checks or guessing categories from display text.
+		public static void format_shared_update_lines (Updates updates,
+			out string[] all_lines, out string[] repo_aur_lines) {
+			// Vala forbids array concatenation on public out parameters.
+			// Accumulate locally, then transfer the completed snapshots.
+			string[] formatted_all = {};
+			string[] formatted_repo_aur = {};
+			foreach (unowned AlpmPackage pkg in updates.repos_updates) {
+				string line;
+				if (pkg.installed_version != null) {
+					line = "%s  %s -> %s".printf (pkg.name, pkg.installed_version, pkg.version);
+				} else {
+					line = "%s  %s".printf (pkg.name, pkg.version);
 				}
-				File? clone_dir = clone_build_files (aur_infos.packagebase, false, null);
-				if (clone_dir != null) {
-					// get last sources
-					// no output to not pollute checkupdates output
-					var launcher = new SubprocessLauncher (SubprocessFlags.STDOUT_SILENCE | SubprocessFlags.STDERR_SILENCE);
-					string cwd = clone_dir.get_path ();
-					launcher.set_cwd (cwd);
-					GenericArray<string> cmdline = get_dynamic_user_cmdline (cwd);
-					cmdline.add ("makepkg");
-					cmdline.add ("--nobuild");
-					cmdline.add ("--noprepare");
-					cmdline.add ("--nodeps");
-					cmdline.add ("--skipinteg");
-					int status = launch_subprocess (launcher, cmdline);
-					if (status == 0) {
-						regenerate_srcinfo (clone_dir.get_basename (), null);
+				formatted_all += line;
+				formatted_repo_aur += line;
+			}
+			foreach (unowned AURPackage pkg in updates.aur_updates) {
+				string line = "%s  %s -> %s".printf (
+					pkg.name, pkg.installed_version, pkg.version);
+				formatted_all += line;
+				formatted_repo_aur += line;
+			}
+			foreach (unowned FlatpakPackage pkg in updates.flatpak_updates) {
+				unowned string? app_name = pkg.app_name;
+				if (app_name == null) {
+					formatted_all += "%s  %s".printf (pkg.name, pkg.version);
+				} else {
+					formatted_all += "%s  %s".printf (app_name, pkg.version);
+				}
+			}
+			all_lines = formatted_all;
+			repo_aur_lines = formatted_repo_aur;
+		}
+
+		// A complete coordinator result is only reusable when the local
+		// typed snapshot agrees *exactly* on package names and versions.
+		// This prevents stale .SRCINFO, split package bases or intervening
+		// transactions from silently showing the wrong version in the GUI
+		// or full CLI. Do not compare ignored/out-of-date lists: the
+		// standalone checker deliberately doesn't output those entries.
+		public static bool updates_match_shared_output (Updates updates, string output,
+			bool repo_aur_only = false) {
+			string[] shared_lines = {};
+			if (output.strip () != "") {
+				foreach (string line in output.strip ().split ("\n")) {
+					if (line.length != 0) {
+						shared_lines += line;
 					}
 				}
 			}
+			string[] local_lines;
+			string[] repo_aur_lines;
+			format_shared_update_lines (updates, out local_lines, out repo_aur_lines);
+			string[] expected_lines = repo_aur_only ? repo_aur_lines : local_lines;
+			if (shared_lines.length != expected_lines.length) {
+				return false;
+			}
+			// Package names are unique within one update snapshot. Order
+			// can differ between separate libalpm/AUR fetches, so compare
+			// complete formatted lines without relying on array ordering.
+			foreach (unowned string expected in shared_lines) {
+				bool match_found = false;
+				foreach (unowned string found in expected_lines) {
+					if (expected == found) {
+						match_found = true;
+						break;
+					}
+				}
+				if (!match_found) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Report progress from the worker on the main context, not its thread.
+		void report_vcs_refresh_progress (string pkgname, uint current, uint total, string stage) {
+			string package_copy = pkgname;
+			uint position = current;
+			uint count = total;
+			string phase = stage;
+			context.invoke (() => {
+				vcs_refresh_progress (package_copy, position, count, phase);
+				return false;
+			});
+		}
+
+		// This is the only source checker, shared by GUI and CLI.
+		// Call only while holding the transaction-wide AUR build lock.
+		bool refresh_vcs_sources (GenericArray<string> vcs_local_pkgs, bool report_progress) {
+			bool success = true;
+			uint total = vcs_local_pkgs.length;
+			uint current = 0;
+			if (report_progress && total == 0) {
+				report_vcs_refresh_progress ("", 0, 0, "empty");
+			}
+			foreach (unowned string pkgname in vcs_local_pkgs) {
+				current++;
+				if (report_progress) {
+					report_vcs_refresh_progress (pkgname, current, total, "start");
+				}
+				// Get the latest AUR build instructions, then refresh VCS sources.
+				AURInfos? aur_infos = aur_plugin.get_infos (pkgname);
+				if (aur_infos == null) {
+					// Locally installed VCS packages do not necessarily exist in AUR.
+					if (report_progress) {
+						report_vcs_refresh_progress (pkgname, current, total, "missing");
+					}
+					continue;
+				}
+				File? clone_dir = clone_build_files (aur_infos.packagebase, false, null);
+				if (clone_dir == null) {
+					success = false;
+					if (report_progress) {
+						report_vcs_refresh_progress (pkgname, current, total, "clone-failed");
+					}
+					continue;
+				}
+				if (report_progress) {
+					report_vcs_refresh_progress (pkgname, current, total, "source");
+				}
+				// Avoid verbose child output; report the package and phase instead.
+				var launcher = new SubprocessLauncher (SubprocessFlags.STDOUT_SILENCE | SubprocessFlags.STDERR_SILENCE);
+				string cwd = clone_dir.get_path ();
+				launcher.set_cwd (cwd);
+				GenericArray<string> cmdline = get_dynamic_user_cmdline (cwd);
+				cmdline.add ("makepkg");
+				cmdline.add ("--nobuild");
+				cmdline.add ("--noprepare");
+				cmdline.add ("--nodeps");
+				cmdline.add ("--skipinteg");
+				int status = launch_subprocess (launcher, cmdline);
+				if (status != 0) {
+					success = false;
+					if (report_progress) {
+						report_vcs_refresh_progress (pkgname, current, total, "source-failed");
+					}
+					continue;
+				}
+				if (report_progress) {
+					report_vcs_refresh_progress (pkgname, current, total, "metadata");
+				}
+				if (!regenerate_srcinfo (clone_dir.get_basename (), null)) {
+					success = false;
+					if (report_progress) {
+						report_vcs_refresh_progress (pkgname, current, total, "metadata-failed");
+					}
+				} else if (report_progress) {
+					report_vcs_refresh_progress (pkgname, current, total, "done");
+				}
+			}
+			return success;
 		}
 
 		HashTable<string, string> get_vcs_last_version (GenericArray<string> vcs_local_pkgs) {
@@ -2285,7 +2766,10 @@ namespace Pamac {
 			}
 		}
 
-		internal async Updates get_aur_updates_async (GenericSet<string?> ignorepkgs) {
+		internal async Updates get_aur_updates_async (
+			GenericSet<string?> ignorepkgs, bool reuse_recent_vcs_sources = false,
+			GenericSet<string?>? explicitly_selected_ignored_updates = null) {
+			last_vcs_scan_reused = false;
 			var updates = new Updates ();
 			try {
 				new Thread<int>.try ("get_aur_updates", () => {
@@ -2293,6 +2777,16 @@ namespace Pamac {
 						// get local pkgs
 						var local_pkgs = new GenericArray<string> ();
 						var vcs_local_pkgs = new GenericArray<string> ();
+						// This ALPM handle was rebuilt from /etc/pacman.conf.
+						// Temporarily lift only explicit GTK update selections so
+						// ignored AUR/VCS candidates are included in discovery.
+						if (explicitly_selected_ignored_updates != null) {
+							foreach (unowned string name in explicitly_selected_ignored_updates) {
+								if (config.ignorepkgs.contains (name)) {
+									alpm_handle.remove_ignorepkg (name);
+								}
+							}
+						}
 						// add ignorepkgs
 						foreach (unowned string name in ignorepkgs) {
 							alpm_handle.add_ignorepkg (name);
@@ -2320,10 +2814,38 @@ namespace Pamac {
 							}
 							pkgcache.next ();
 						}
-						get_aur_updates_real (aur_plugin.get_multi_infos (local_pkgs), vcs_local_pkgs, ref updates);
-						// remove ignorepkgs
+						// Called by Transaction.run_async() while holding the exclusive
+						// AUR build lock, from selection through build/install.
+						last_vcs_scan_reused = config.check_aur_vcs_updates &&
+							reuse_recent_vcs_sources && can_reuse_vcs_snapshot (vcs_local_pkgs);
+						// GTK gets explicit status even when a prior source
+						// refresh is reused (no per-package scan events exist).
+						// CLI doesn't opt in and keeps its existing output.
+						if (reuse_recent_vcs_sources && config.check_aur_vcs_updates) {
+							report_vcs_refresh_progress ("", 0, vcs_local_pkgs.length,
+								last_vcs_scan_reused ? "reuse" : "rescan");
+						}
+						aur_vcs_pkgs.remove_all ();
+						last_vcs_refresh_success = !config.check_aur_vcs_updates ||
+							last_vcs_scan_reused ||
+							refresh_vcs_sources (vcs_local_pkgs, true);
+						if (last_vcs_refresh_success) {
+							if (reuse_recent_vcs_sources && config.check_aur_vcs_updates) {
+								report_vcs_refresh_progress ("", 0, vcs_local_pkgs.length,
+									"aur-info");
+							}
+							get_aur_updates_real (aur_plugin.get_multi_infos (local_pkgs), vcs_local_pkgs, ref updates);
+						}
+						// Restore the configured ignores after this read-only scan.
 						foreach (unowned string name in ignorepkgs) {
 							alpm_handle.remove_ignorepkg (name);
+						}
+						if (explicitly_selected_ignored_updates != null) {
+							foreach (unowned string name in explicitly_selected_ignored_updates) {
+								if (config.ignorepkgs.contains (name)) {
+									alpm_handle.add_ignorepkg (name);
+								}
+							}
 						}
 					}
 					context.invoke (get_aur_updates_async.callback);
@@ -2331,6 +2853,7 @@ namespace Pamac {
 				});
 				yield;
 			} catch (Error e) {
+				last_vcs_refresh_success = false;
 				warning (e.message);
 			}
 			return updates;
